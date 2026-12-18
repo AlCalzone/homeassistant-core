@@ -706,67 +706,16 @@ async def test_check_pre_provisioned_device_remove_device(
         assert len(device_registry.devices) == 2
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        pytest.param("added", id="node_added_during_setup"),
-        pytest.param("removed", id="node_removed_during_setup"),
-        pytest.param("replaced", id="node_replaced_during_setup"),
-    ],
-)
-async def test_setup_tracks_nodes_changed_during_setup(
-    hass: HomeAssistant,
-    device_registry: dr.DeviceRegistry,
-    entity_registry: er.EntityRegistry,
-    client: MagicMock,
-    multisensor_6: Node,
-    hank_binary_switch: Node,
-    climate_radio_thermostat_ct100_plus: Node,
-    zp3111_not_ready_state: NodeDataType,
-    hank_binary_switch_state: NodeDataType,
-    change: str,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Test setup creates a device with entities for a node added or replaced while it runs and none for a removed node."""
-    # Build the events that add a new node, remove the thermostat or replace it with a switch
-    removed_node = climate_radio_thermostat_ct100_plus
-    added_state = {**deepcopy(zp3111_not_ready_state), "isSecure": False}
-    if change == "replaced":
-        added_state = deepcopy(hank_binary_switch_state)
-        added_state["nodeId"] = removed_node.node_id
-    events = []
-    if change in ("removed", "replaced"):
-        events.append(
-            Event(
-                "node removed",
-                {
-                    "source": "controller",
-                    "event": "node removed",
-                    "reason": 0 if change == "removed" else 3,
-                    "node": {"nodeId": removed_node.node_id},
-                },
-            )
-        )
-    if change in ("added", "replaced"):
-        events.append(
-            Event(
-                "node added",
-                {
-                    "source": "controller",
-                    "event": "node added",
-                    "node": added_state,
-                    "result": {},
-                },
-            )
-        )
+async def _async_set_up_with_events_during_setup(
+    hass: HomeAssistant, client: MagicMock, events: list[Event], node: Node
+) -> MockConfigEntry:
+    """Set up a Z-Wave JS config entry and send controller events once setup reaches the node."""
 
-    # Send the events once setup reaches the multisensor and the thermostat still waits for its setup
     def get_provisioning_entry(node_id: int) -> None:
-        if node_id == multisensor_6.node_id:
+        if node_id == node.node_id:
             for event in events:
                 hass.loop.call_soon(client.driver.controller.receive_event, event)
 
-    # Set up the config entry with that hook on the provisioning lookup
     entry = MockConfigEntry(domain=DOMAIN, data={"url": "ws://test.org"})
     entry.add_to_hass(hass)
     with patch(
@@ -775,6 +724,162 @@ async def test_setup_tracks_nodes_changed_during_setup(
     ):
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
+    return entry
+
+
+def _node_ids_with_commands(client: MagicMock) -> set[int]:
+    """Return the IDs of the nodes that got a command."""
+    return {
+        call_args[0][0]["nodeId"]
+        for call_args in client.async_send_command.call_args_list
+        if "nodeId" in call_args[0][0]
+    }
+
+
+async def test_setup_sets_up_node_added_during_setup(
+    hass: HomeAssistant,
+    device_registry: dr.DeviceRegistry,
+    entity_registry: er.EntityRegistry,
+    client: MagicMock,
+    multisensor_6: Node,
+    hank_binary_switch: Node,
+    climate_radio_thermostat_ct100_plus: Node,
+    zp3111_not_ready_state: NodeDataType,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a node added during setup gets a device with entities and the nodes that still wait are set up."""
+    # Add a new node once setup reaches the multisensor and the thermostat still waits for its setup
+    events = [
+        Event(
+            "node added",
+            {
+                "source": "controller",
+                "event": "node added",
+                "node": {**deepcopy(zp3111_not_ready_state), "isSecure": False},
+                "result": {},
+            },
+        )
+    ]
+    entry = await _async_set_up_with_events_during_setup(
+        hass, client, events, multisensor_6
+    )
+    added_node = client.driver.controller.nodes[zp3111_not_ready_state["nodeId"]]
+
+    # The entry is loaded without event errors and every node that existed before setup has a device
+    assert entry.state is ConfigEntryState.LOADED
+    assert "Error handling event" not in caplog.text
+    for node in (
+        multisensor_6,
+        hank_binary_switch,
+        climate_radio_thermostat_ct100_plus,
+    ):
+        assert device_registry.async_get_device_by_identifier(
+            get_device_id(client.driver, node), entry.entry_id
+        )
+
+    # The added node has a device with entities
+    device = device_registry.async_get_device_by_identifier(
+        get_device_id(client.driver, added_node), entry.entry_id
+    )
+    assert device
+    assert er.async_entries_for_device(entity_registry, device.id)
+
+    # Every node that existed before setup got its commands
+    assert _node_ids_with_commands(client) == {
+        multisensor_6.node_id,
+        hank_binary_switch.node_id,
+        climate_radio_thermostat_ct100_plus.node_id,
+    }
+
+
+async def test_setup_skips_node_removed_during_setup(
+    hass: HomeAssistant,
+    device_registry: dr.DeviceRegistry,
+    client: MagicMock,
+    multisensor_6: Node,
+    hank_binary_switch: Node,
+    climate_radio_thermostat_ct100_plus: Node,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a node removed during setup gets no device or command and the other nodes are set up."""
+    # Remove the thermostat once setup reaches the multisensor and the thermostat still waits for its setup
+    removed_node = climate_radio_thermostat_ct100_plus
+    events = [
+        Event(
+            "node removed",
+            {
+                "source": "controller",
+                "event": "node removed",
+                "reason": 0,
+                "node": {"nodeId": removed_node.node_id},
+            },
+        )
+    ]
+    entry = await _async_set_up_with_events_during_setup(
+        hass, client, events, multisensor_6
+    )
+
+    # The entry is loaded without event errors and the nodes that stay have a device
+    assert entry.state is ConfigEntryState.LOADED
+    assert "Error handling event" not in caplog.text
+    for node in (multisensor_6, hank_binary_switch):
+        assert device_registry.async_get_device_by_identifier(
+            get_device_id(client.driver, node), entry.entry_id
+        )
+
+    # The removed node has no device
+    assert not device_registry.async_get_device_by_identifier(
+        get_device_id(client.driver, removed_node), entry.entry_id
+    )
+
+    # Only the nodes that stay got commands
+    assert _node_ids_with_commands(client) == {
+        multisensor_6.node_id,
+        hank_binary_switch.node_id,
+    }
+
+
+async def test_setup_sets_up_node_replaced_during_setup(
+    hass: HomeAssistant,
+    device_registry: dr.DeviceRegistry,
+    entity_registry: er.EntityRegistry,
+    client: MagicMock,
+    multisensor_6: Node,
+    hank_binary_switch: Node,
+    climate_radio_thermostat_ct100_plus: Node,
+    hank_binary_switch_state: NodeDataType,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a node replaced during setup gets a device for the new node with entities and the other nodes are set up."""
+    # Replace the thermostat with a switch once setup reaches the multisensor and the thermostat still waits for its setup
+    replaced_node = climate_radio_thermostat_ct100_plus
+    events = [
+        Event(
+            "node removed",
+            {
+                "source": "controller",
+                "event": "node removed",
+                "reason": 3,
+                "node": {"nodeId": replaced_node.node_id},
+            },
+        ),
+        Event(
+            "node added",
+            {
+                "source": "controller",
+                "event": "node added",
+                "node": {
+                    **deepcopy(hank_binary_switch_state),
+                    "nodeId": replaced_node.node_id,
+                },
+                "result": {},
+            },
+        ),
+    ]
+    entry = await _async_set_up_with_events_during_setup(
+        hass, client, events, multisensor_6
+    )
+    new_node = client.driver.controller.nodes[replaced_node.node_id]
 
     # The entry is loaded without event errors and the other nodes have a device
     assert entry.state is ConfigEntryState.LOADED
@@ -784,27 +889,84 @@ async def test_setup_tracks_nodes_changed_during_setup(
             get_device_id(client.driver, node), entry.entry_id
         )
 
-    # A removed node has no device and gets no command
-    if change == "removed":
-        assert not device_registry.async_get_device_by_identifier(
-            get_device_id(client.driver, removed_node), entry.entry_id
-        )
-        assert removed_node.node_id not in {
-            call_args[0][0].get("nodeId")
-            for call_args in client.async_send_command.call_args_list
-        }
-        return
-
-    # An added or replacing node has a device with entities
-    added_node = client.driver.controller.nodes[added_state["nodeId"]]
-    assert added_node is not removed_node
+    # The node ID has a device of the new node with entities
+    assert new_node is not replaced_node
     device = device_registry.async_get_device_by_identifier(
-        get_device_id(client.driver, added_node), entry.entry_id
+        get_device_id(client.driver, new_node), entry.entry_id
     )
     assert device
-    if change == "replaced":
-        assert get_device_id_ext(client.driver, added_node) in device.identifiers
+    assert get_device_id_ext(client.driver, new_node) in device.identifiers
+    assert get_device_id_ext(client.driver, replaced_node) not in device.identifiers
     assert er.async_entries_for_device(entity_registry, device.id)
+
+    # The other nodes and the new node got commands
+    assert _node_ids_with_commands(client) == {
+        multisensor_6.node_id,
+        hank_binary_switch.node_id,
+        new_node.node_id,
+    }
+
+
+async def test_setup_cancels_started_node_setups_when_cancelled(
+    hass: HomeAssistant,
+    device_registry: dr.DeviceRegistry,
+    client: MagicMock,
+    multisensor_6: Node,
+    hank_binary_switch: Node,
+    climate_radio_thermostat_ct100_plus: Node,
+) -> None:
+    """Test cancelling setup while it starts node setups cancels the started node setups before they add a device."""
+    # Hold every node setup at the provisioning lookup until the test releases it
+    controller_node_id = client.driver.controller.own_node.node_id
+    node_setup_started = asyncio.Event()
+    release_node_setups = asyncio.Event()
+    started_node_ids: list[int] = []
+    cancelled_node_ids: list[int] = []
+
+    async def get_provisioning_entry(node_id: int) -> None:
+        if node_id == controller_node_id:
+            return
+        started_node_ids.append(node_id)
+        node_setup_started.set()
+        try:
+            await release_node_setups.wait()
+        except asyncio.CancelledError:
+            cancelled_node_ids.append(node_id)
+            raise
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"url": "ws://test.org"})
+    entry.add_to_hass(hass)
+    with patch(
+        f"{CONTROLLER_PATCH_PREFIX}.async_get_provisioning_entry",
+        side_effect=get_provisioning_entry,
+    ):
+        # Start setup and wait until the first node setup is held
+        setup_task = hass.async_create_task(
+            hass.config_entries.async_setup(entry.entry_id)
+        )
+        await node_setup_started.wait()
+
+        # Cancel setup while its loop still starts node setups and release the held node setups
+        setup_task.cancel()
+        release_node_setups.set()
+        with pytest.raises(asyncio.CancelledError):
+            await setup_task
+        await hass.async_block_till_done()
+
+    # The entry failed setup and every started node setup was cancelled
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert started_node_ids == [multisensor_6.node_id]
+    assert cancelled_node_ids == started_node_ids
+
+    # No node got a device
+    for node in (
+        multisensor_6,
+        hank_binary_switch,
+        climate_radio_thermostat_ct100_plus,
+    ):
+        assert not device_registry.async_get_device_by_identifier(
+            get_device_id(client.driver, node), entry.entry_id
+        )
 
 
 @pytest.mark.usefixtures("integration")
