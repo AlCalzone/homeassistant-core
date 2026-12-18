@@ -916,7 +916,7 @@ async def test_setup_cancels_started_node_setups_when_cancelled(
     climate_radio_thermostat_ct100_plus: Node,
 ) -> None:
     """Test cancelling setup while it starts node setups cancels the started node setups before they add a device."""
-    # Hold every node setup at the provisioning lookup until the test releases it
+    # Hold every node setup except the controller's at the provisioning lookup until the test releases it
     controller_node_id = client.driver.controller.own_node.node_id
     node_setup_started = asyncio.Event()
     release_node_setups = asyncio.Event()
@@ -946,7 +946,7 @@ async def test_setup_cancels_started_node_setups_when_cancelled(
         )
         await node_setup_started.wait()
 
-        # Cancel setup while its loop still starts node setups and release the held node setups
+        # Cancel setup while its loop still starts node setups. Release the held node setups so one that was not cancelled would finish
         setup_task.cancel()
         release_node_setups.set()
         with pytest.raises(asyncio.CancelledError):
@@ -958,7 +958,7 @@ async def test_setup_cancels_started_node_setups_when_cancelled(
     assert started_node_ids == [multisensor_6.node_id]
     assert cancelled_node_ids == started_node_ids
 
-    # No node got a device
+    # No node besides the controller got a device
     for node in (
         multisensor_6,
         hank_binary_switch,
