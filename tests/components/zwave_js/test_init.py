@@ -706,8 +706,15 @@ async def test_check_pre_provisioned_device_remove_device(
         assert len(device_registry.devices) == 2
 
 
-@pytest.mark.parametrize("change", ["added", "removed", "replaced"])
-async def test_nodes_change_during_setup(
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param("added", id="node_added_during_setup"),
+        pytest.param("removed", id="node_removed_during_setup"),
+        pytest.param("replaced", id="node_replaced_during_setup"),
+    ],
+)
+async def test_setup_tracks_nodes_changed_during_setup(
     hass: HomeAssistant,
     device_registry: dr.DeviceRegistry,
     entity_registry: er.EntityRegistry,
@@ -720,7 +727,8 @@ async def test_nodes_change_during_setup(
     change: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test setup continues when the nodes change while they are set up."""
+    """Test setup gives a node added or replaced while it runs a device and entities and skips a removed node."""
+    # Build the events that add a new node, remove the thermostat or replace it with a switch
     removed_node = climate_radio_thermostat_ct100_plus
     added_state = {**deepcopy(zp3111_not_ready_state), "isSecure": False}
     if change == "replaced":
@@ -752,12 +760,13 @@ async def test_nodes_change_during_setup(
             )
         )
 
+    # Send the events once setup reaches the multisensor and the thermostat still waits for its setup
     def get_provisioning_entry(node_id: int) -> None:
-        # Change the nodes while the setup loop has the removed node left to start
         if node_id == multisensor_6.node_id:
             for event in events:
                 hass.loop.call_soon(client.driver.controller.receive_event, event)
 
+    # Set up the config entry with that hook on the provisioning lookup
     entry = MockConfigEntry(domain=DOMAIN, data={"url": "ws://test.org"})
     entry.add_to_hass(hass)
     with patch(
@@ -767,12 +776,15 @@ async def test_nodes_change_during_setup(
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
+    # The entry is loaded without event errors and the other nodes have a device
     assert entry.state is ConfigEntryState.LOADED
     assert "Error handling event" not in caplog.text
     for node in (multisensor_6, hank_binary_switch):
         assert device_registry.async_get_device_by_identifier(
             get_device_id(client.driver, node), entry.entry_id
         )
+
+    # A removed node has no device and gets no command
     if change == "removed":
         assert not device_registry.async_get_device_by_identifier(
             get_device_id(client.driver, removed_node), entry.entry_id
@@ -783,6 +795,7 @@ async def test_nodes_change_during_setup(
         }
         return
 
+    # An added or replacing node has a device with entities
     added_node = client.driver.controller.nodes[added_state["nodeId"]]
     assert added_node is not removed_node
     device = device_registry.async_get_device_by_identifier(
