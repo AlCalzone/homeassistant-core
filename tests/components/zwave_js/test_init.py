@@ -727,7 +727,7 @@ async def test_setup_tracks_nodes_changed_during_setup(
     change: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test setup gives a node added or replaced while it runs a device and entities and skips a removed node."""
+    """Test setup creates a device with entities for a node added or replaced while it runs and none for a removed node."""
     # Build the events that add a new node, remove the thermostat or replace it with a switch
     removed_node = climate_radio_thermostat_ct100_plus
     added_state = {**deepcopy(zp3111_not_ready_state), "isSecure": False}
