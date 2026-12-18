@@ -706,40 +706,57 @@ async def test_check_pre_provisioned_device_remove_device(
         assert len(device_registry.devices) == 2
 
 
-@pytest.mark.parametrize("event_type", ["node added", "node removed"])
+@pytest.mark.parametrize("change", ["added", "removed", "replaced"])
 async def test_nodes_change_during_setup(
     hass: HomeAssistant,
     device_registry: dr.DeviceRegistry,
+    entity_registry: er.EntityRegistry,
     client: MagicMock,
     multisensor_6: Node,
     hank_binary_switch: Node,
     climate_radio_thermostat_ct100_plus: Node,
     zp3111_not_ready_state: NodeDataType,
-    event_type: str,
+    hank_binary_switch_state: NodeDataType,
+    change: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Test setup continues when the nodes change while they are set up."""
     removed_node = climate_radio_thermostat_ct100_plus
-    event = Event(
-        event_type,
-        {
-            "source": "controller",
-            "event": event_type,
-            "node": {**deepcopy(zp3111_not_ready_state), "isSecure": False},
-            "result": {},
-        }
-        if event_type == "node added"
-        else {
-            "source": "controller",
-            "event": event_type,
-            "reason": 0,
-            "node": {"nodeId": removed_node.node_id},
-        },
-    )
+    added_state = {**deepcopy(zp3111_not_ready_state), "isSecure": False}
+    if change == "replaced":
+        added_state = deepcopy(hank_binary_switch_state)
+        added_state["nodeId"] = removed_node.node_id
+    events = []
+    if change in ("removed", "replaced"):
+        events.append(
+            Event(
+                "node removed",
+                {
+                    "source": "controller",
+                    "event": "node removed",
+                    "reason": 0 if change == "removed" else 3,
+                    "node": {"nodeId": removed_node.node_id},
+                },
+            )
+        )
+    if change in ("added", "replaced"):
+        events.append(
+            Event(
+                "node added",
+                {
+                    "source": "controller",
+                    "event": "node added",
+                    "node": added_state,
+                    "result": {},
+                },
+            )
+        )
 
     def get_provisioning_entry(node_id: int) -> None:
         # Change the nodes while the setup loop has the removed node left to start
         if node_id == multisensor_6.node_id:
-            hass.loop.call_soon(client.driver.controller.receive_event, event)
+            for event in events:
+                hass.loop.call_soon(client.driver.controller.receive_event, event)
 
     entry = MockConfigEntry(domain=DOMAIN, data={"url": "ws://test.org"})
     entry.add_to_hass(hass)
@@ -751,11 +768,12 @@ async def test_nodes_change_during_setup(
         await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.LOADED
+    assert "Error handling event" not in caplog.text
     for node in (multisensor_6, hank_binary_switch):
         assert device_registry.async_get_device_by_identifier(
             get_device_id(client.driver, node), entry.entry_id
         )
-    if event_type == "node removed":
+    if change == "removed":
         assert not device_registry.async_get_device_by_identifier(
             get_device_id(client.driver, removed_node), entry.entry_id
         )
@@ -763,6 +781,17 @@ async def test_nodes_change_during_setup(
             call_args[0][0].get("nodeId")
             for call_args in client.async_send_command.call_args_list
         }
+        return
+
+    added_node = client.driver.controller.nodes[added_state["nodeId"]]
+    assert added_node is not removed_node
+    device = device_registry.async_get_device_by_identifier(
+        get_device_id(client.driver, added_node), entry.entry_id
+    )
+    assert device
+    if change == "replaced":
+        assert get_device_id_ext(client.driver, added_node) in device.identifiers
+    assert er.async_entries_for_device(entity_registry, device.id)
 
 
 @pytest.mark.usefixtures("integration")
