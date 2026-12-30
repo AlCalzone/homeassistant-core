@@ -24,7 +24,7 @@ PARALLEL_UPDATES = 0
 class SystemBridgeBinarySensorEntityDescription(BinarySensorEntityDescription):
     """Class describing System Bridge binary sensor entities."""
 
-    value_fn: Callable
+    value_fn: Callable[[SystemBridgeData], bool | None]
 
 
 def camera_in_use(data: SystemBridgeData) -> bool | None:
@@ -43,18 +43,26 @@ BASE_BINARY_SENSOR_TYPES: tuple[SystemBridgeBinarySensorEntityDescription, ...] 
     SystemBridgeBinarySensorEntityDescription(
         key="locked",
         translation_key="locked",
-        value_fn=lambda data: data.system.locked,
+        device_class=BinarySensorDeviceClass.LOCK,
+        # The lock device class is on when unlocked
+        value_fn=lambda data: (
+            None
+            if data.system is None or data.system.locked is None
+            else not data.system.locked
+        ),
     ),
     SystemBridgeBinarySensorEntityDescription(
         key="pending_reboot",
         translation_key="pending_reboot",
-        value_fn=lambda data: data.system.pending_reboot,
+        value_fn=lambda data: data.system.pending_reboot if data.system else None,
     ),
     SystemBridgeBinarySensorEntityDescription(
         key="version_available",
         device_class=BinarySensorDeviceClass.UPDATE,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda data: data.system.version_newer_available,
+        value_fn=lambda data: (
+            data.system.version_newer_available if data.system else None
+        ),
     ),
 )
 
@@ -62,7 +70,7 @@ BATTERY_BINARY_SENSOR_TYPES: tuple[SystemBridgeBinarySensorEntityDescription, ..
     SystemBridgeBinarySensorEntityDescription(
         key="battery_is_charging",
         device_class=BinarySensorDeviceClass.BATTERY_CHARGING,
-        value_fn=lambda data: data.battery.is_charging,
+        value_fn=lambda data: data.battery.is_charging if data.battery else None,
     ),
 )
 
@@ -70,7 +78,7 @@ AC_CONNECTED_BINARY_SENSOR_TYPE = SystemBridgeBinarySensorEntityDescription(
     key="ac_connected",
     translation_key="ac_connected",
     device_class=BinarySensorDeviceClass.PLUG,
-    value_fn=lambda data: data.battery.ac_connected,
+    value_fn=lambda data: data.battery.ac_connected if data.battery else None,
 )
 
 
@@ -98,7 +106,7 @@ async def async_setup_entry(
         )
 
     # Desktops have no mains supply to report, so leave the sensor out there
-    if coordinator.data.battery.ac_connected is not None:
+    if coordinator.data.battery and coordinator.data.battery.ac_connected is not None:
         entities.append(
             SystemBridgeBinarySensor(
                 coordinator, AC_CONNECTED_BINARY_SENSOR_TYPE, entry.data[CONF_PORT]
@@ -129,6 +137,6 @@ class SystemBridgeBinarySensor(SystemBridgeEntity, BinarySensorEntity):
 
     @property
     @override
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return the boolean state of the binary sensor."""
         return self.entity_description.value_fn(self.coordinator.data)

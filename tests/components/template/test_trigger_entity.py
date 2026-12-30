@@ -21,6 +21,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import Context, HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
     condition,
     config_validation as cv,
@@ -112,8 +113,10 @@ async def test_validator_error_recovery(
     entity._handle_coordinator_update()
     assert entity._attr_icon is None
     assert hass.states.get("test.entity").state == "second"
-    assert "Error validating template result 'invalid'" in caplog.text
-    assert "for attribute '_attr_icon' in entity test.entity" in caplog.text
+    assert (
+        "Received invalid test icon: invalid for entity test.entity "
+        "from template '{{ icon }}'"
+    ) in caplog.text
 
     coordinator._execute_update({"icon": "mdi:lightbulb", "value": "third"})
     entity._handle_coordinator_update()
@@ -311,6 +314,92 @@ async def test_trigger_variables(
 
 
 @pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (HomeAssistantError("action failed"), "Error executing actions"),
+        (ValueError("action failed"), "Unexpected error executing actions"),
+    ],
+)
+async def test_no_update_when_actions_fail(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    message: str,
+) -> None:
+    """Test a failing action is logged and does not update the entities."""
+    hass.services.async_register("test", "fail", Mock(side_effect=error))
+    with assert_setup_component(1, DOMAIN):
+        assert await async_setup_component(
+            hass,
+            DOMAIN,
+            {
+                "template": {
+                    "triggers": {"trigger": "event", "event_type": "my_event"},
+                    "actions": [{"action": "test.fail"}],
+                    "sensor": {"name": "test", "state": "on"},
+                },
+            },
+        )
+    await hass.async_block_till_done()
+
+    hass.bus.async_fire("my_event")
+    await hass.async_block_till_done()
+
+    assert f"{message} for sensor.test: action failed" in caplog.text
+    assert "Task exception was never retrieved" not in caplog.text
+    state = hass.states.get("sensor.test")
+    assert state
+    assert state.state == STATE_UNKNOWN
+
+
+async def test_no_update_when_actions_already_running(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test entities are not updated when the actions refuse to start."""
+    with assert_setup_component(1, DOMAIN):
+        assert await async_setup_component(
+            hass,
+            DOMAIN,
+            {
+                "template": {
+                    "triggers": {"trigger": "event", "event_type": "my_event"},
+                    "actions": [
+                        {"delay": {"seconds": 5}},
+                        {"variables": {"fetched": "{{ trigger.event.data.value }}"}},
+                    ],
+                    "sensor": {"name": "test", "state": "{{ fetched }}"},
+                },
+            },
+        )
+    await hass.async_block_till_done()
+
+    # Yield instead of blocking, the first run waits in its delay.
+    hass.bus.async_fire("my_event", {"value": "first"})
+    await asyncio.sleep(0)
+
+    # The actions run in single mode, so this run is refused while the first
+    # run is still in its delay.
+    hass.bus.async_fire("my_event", {"value": "second"})
+    await asyncio.sleep(0)
+
+    assert "Already running" in caplog.text
+    assert "'fetched' is undefined" not in caplog.text
+    state = hass.states.get("sensor.test")
+    assert state
+    assert state.state == STATE_UNKNOWN
+
+    freezer.tick(5)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.test")
+    assert state
+    assert state.state == "first"
+
+
+@pytest.mark.parametrize(
     "actions",
     [
         pytest.param({}, id="without_actions"),
@@ -425,6 +514,7 @@ async def test_variables_error_logs_without_entity_config(
             "template": {
                 "variables": {"a": "{{ 'x' * 1.5 }}"},
                 "triggers": {"trigger": "event", "event_type": "my_event"},
+                "sensor": [],
             },
         },
     )

@@ -26,6 +26,7 @@ from miio import (
     FanMiot,
     FanP5,
     FanZA5,
+    HeaterMiot,
     RoborockVacuum,
     Timer,
     VacuumStatus,
@@ -52,6 +53,9 @@ from .const import (
     DOMAIN,
     MODEL_AIRFRESH_A1,
     MODEL_AIRFRESH_T2017,
+    MODEL_AIRHUMIDIFIER_MJJSQ,
+    MODEL_AIRPURIFIER_3H,
+    MODEL_AIRPURIFIER_4_LITE_RMB1,
     MODEL_FAN_1C,
     MODEL_FAN_P5,
     MODEL_FAN_P9,
@@ -63,6 +67,7 @@ from .const import (
     MODELS_AIR_MONITOR,
     MODELS_FAN,
     MODELS_FAN_MIIO,
+    MODELS_HEATER_MIOT,
     MODELS_HUMIDIFIER,
     MODELS_HUMIDIFIER_MIIO,
     MODELS_HUMIDIFIER_MIOT,
@@ -102,6 +107,7 @@ FAN_PLATFORMS = [
     Platform.SENSOR,
     Platform.SWITCH,
 ]
+HEATER_PLATFORMS = [Platform.CLIMATE]
 HUMIDIFIER_PLATFORMS = [
     Platform.BINARY_SENSOR,
     Platform.HUMIDIFIER,
@@ -124,7 +130,6 @@ MODEL_TO_CLASS_MAP = {
     MODEL_FAN_P9: FanMiot,
     MODEL_FAN_P10: FanMiot,
     MODEL_FAN_P11: FanMiot,
-    MODEL_FAN_P18: FanMiot,
     MODEL_FAN_P33: FanMiot,
     MODEL_FAN_P5: FanP5,
     MODEL_FAN_ZA5: FanZA5,
@@ -136,6 +141,9 @@ LAZY_DISCOVER_FOR_MODEL = {
     "zhimi.fan.za5": True,
     "zhimi.airpurifier.za1": True,
     "dmaker.fan.1c": True,
+    MODEL_AIRPURIFIER_3H: True,
+    MODEL_AIRPURIFIER_4_LITE_RMB1: True,
+    MODEL_AIRHUMIDIFIER_MJJSQ: True,
 }
 
 
@@ -170,6 +178,8 @@ def get_platforms(config_entry):
             return HUMIDIFIER_PLATFORMS
         if model in MODELS_FAN:
             return FAN_PLATFORMS
+        if model in MODELS_HEATER_MIOT:
+            return HEATER_PLATFORMS
         if model in MODELS_LIGHT:
             return LIGHT_PLATFORMS
         for vacuum_model in MODELS_VACUUM:
@@ -189,6 +199,20 @@ def get_platforms(config_entry):
     return []
 
 
+async def _async_executor_job[_T](hass: HomeAssistant, target: Callable[[], _T]) -> _T:
+    """Run a blocking device call, turning network errors into UpdateFailed.
+
+    python-miio lets socket errors escape as a plain OSError. TimeoutError is an
+    OSError too, so it is re-raised to keep the coordinator's timeout log.
+    """
+    try:
+        return await hass.async_add_executor_job(target)
+    except TimeoutError:
+        raise
+    except OSError as ex:
+        raise UpdateFailed(ex) from ex
+
+
 def _async_update_data_default(hass, device):
     async def update():
         """Fetch data from the device using async_add_executor_job."""
@@ -196,7 +220,7 @@ def _async_update_data_default(hass, device):
         async def _async_fetch_data():
             """Fetch data from the device."""
             async with asyncio.timeout(POLLING_TIMEOUT_SEC):
-                state = await hass.async_add_executor_job(device.status)
+                state = await _async_executor_job(hass, device.status)
                 _LOGGER.debug("Got new state: %s", state)
                 return state
 
@@ -285,7 +309,7 @@ def _async_update_data_vacuum(
 
         async def execute_update() -> VacuumCoordinatorData:
             async with asyncio.timeout(POLLING_TIMEOUT_SEC):
-                state = await hass.async_add_executor_job(update)
+                state = await _async_executor_job(hass, update)
                 _LOGGER.debug("Got new vacuum state: %s", state)
                 return state
 
@@ -324,6 +348,7 @@ async def async_create_miio_device_and_coordinator(
     if (
         model not in MODELS_HUMIDIFIER
         and model not in MODELS_FAN
+        and model not in MODELS_HEATER_MIOT
         and model not in MODELS_VACUUM
         and not model.startswith(ROBOROCK_GENERIC)
         and not model.startswith(ROCKROBO_GENERIC)
@@ -364,10 +389,17 @@ async def async_create_miio_device_and_coordinator(
         update_method = _async_update_data_vacuum
         coordinator_class = DataUpdateCoordinator[VacuumCoordinatorData]
     # Pedestal fans
+    elif model == MODEL_FAN_P18:
+        # python-miio 0.5.12 maps this model to the P10 but lacks its supported
+        # angles. Fixed upstream in rytilahti/python-miio#1496, but not released yet.
+        device = FanMiot(host, token, lazy_discover=lazy_discover, model=MODEL_FAN_P10)
     elif model in MODEL_TO_CLASS_MAP:
         device = MODEL_TO_CLASS_MAP[model](host, token, lazy_discover=lazy_discover)
     elif model in MODELS_FAN_MIIO:
         device = Fan(host, token, lazy_discover=lazy_discover, model=model)
+    # Heaters
+    elif model in MODELS_HEATER_MIOT:
+        device = HeaterMiot(host, token, lazy_discover=lazy_discover, model=model)
     else:
         _LOGGER.error(
             (

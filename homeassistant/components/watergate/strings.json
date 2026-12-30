@@ -30,6 +30,9 @@
   },
   "entity": {
     "binary_sensor": {
+      "external_power": {
+        "name": "External power"
+      },
       "mqtt_connected": {
         "name": "MQTT connected"
       },
@@ -90,6 +93,9 @@
       }
     },
     "sensor": {
+      "battery_voltage": {
+        "name": "Battery voltage"
+      },
       "mqtt_up_since": {
         "name": "MQTT up since"
       },
@@ -138,6 +144,9 @@
     },
     "device_unavailable": {
       "message": "Sonic device is unavailable"
+    },
+    "empty_response": {
+      "message": "Sonic device returned an empty response"
     },
     "reboot_failed": {
       "message": "Failed to reboot the device"
